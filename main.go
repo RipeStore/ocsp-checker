@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -24,7 +25,7 @@ import (
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ocsp"
-	
+
 	// Clandestine's Fix: Using the maintained fork for SHA-256 P12 support
 	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
@@ -34,17 +35,35 @@ var staticFiles embed.FS
 
 // Config
 const (
-	MaxUploadSize = 10 << 20 // 10 MB
+	MaxUploadSize = 300 << 20 // 300 MB (for IPAs)
 	JobRetention  = 10 * time.Minute
 )
 
+// JobResult for P12 checker
 type JobResult struct {
 	ID           string    `json:"id"`
 	Status       string    `json:"status"` // "processing", "good", "revoked", "unknown", "error"
 	RevokedAt    string    `json:"revoked_at,omitempty"`
 	SerialNumber string    `json:"serial,omitempty"`
 	Message      string    `json:"message,omitempty"`
+	CertInfo     string    `json:"cert_info,omitempty"` // <-- ADDED for "More Info"
 	CreatedAt    time.Time `json:"-"`
+}
+
+// Struct for IPA cert check request
+type IPACertCheckRequest struct {
+	Certs []string `json:"certs"` // Array of base64-encoded cert strings
+}
+
+// Struct for individual cert OCSP result
+type CertOCSPResult struct {
+	Status       string `json:"status"` // "good", "revoked", "unknown", "error"
+	Subject      string `json:"subject"`
+	Serial       string `json:"serial"`
+	Message      string `json:"message"`
+	RevokedAt    string `json:"revoked_at,omitempty"`
+	CertInfo     string `json:"cert_info"`
+	IssuerNotFound bool   `json:"issuer_not_found,omitempty"`
 }
 
 var (
@@ -87,18 +106,19 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", indexHandler)
-	mux.HandleFunc("/upload", uploadHandler)
+	mux.HandleFunc("/upload-p12", p12UploadHandler)  // Renamed
+	mux.HandleFunc("/check-ipa-certs", ipaCheckHandler) // NEW
 	mux.HandleFunc("/result/", resultHandler)
 
 	srv := &http.Server{
 		Addr:         ":6969",
 		Handler:      mux,
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		ReadTimeout:  10 * time.Second, // Increased for larger uploads
+		WriteTimeout: 20 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
 
-	log.Println("Starting hardened server on :6969")
+	log.Println("Starting server on :6969 with IPA support")
 	log.Fatal(srv.ListenAndServe())
 }
 
@@ -122,7 +142,8 @@ func indexHandler(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "index.html", time.Now(), readSeeker)
 }
 
-func uploadHandler(w http.ResponseWriter, r *http.Request) {
+// p12UploadHandler handles the .p12 file uploads
+func p12UploadHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
@@ -149,7 +170,7 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("Job received: %s (%d bytes)", fh.Filename, len(data))
+	log.Printf("P12 Job received: %s (%d bytes)", fh.Filename, len(data))
 
 	id := uuid.New().String()
 	saveResult(id, JobResult{ID: id, Status: "processing", Message: "queued", CreatedAt: time.Now()})
@@ -163,6 +184,55 @@ func uploadHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+}
+
+// ipaCheckHandler handles OCSP checks for certs extracted from an IPA
+func ipaCheckHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var reqData IPACertCheckRequest
+	if err := json.NewDecoder(r.Body).Decode(&reqData); err != nil {
+		http.Error(w, "Invalid JSON body", http.StatusBadRequest)
+		return
+	}
+
+	if len(reqData.Certs) == 0 {
+		http.Error(w, "No certificates provided", http.StatusBadRequest)
+		return
+	}
+
+	log.Printf("IPA Cert Check job received: %d certs", len(reqData.Certs))
+
+	var results []CertOCSPResult
+	var wg sync.WaitGroup
+	resultsChan := make(chan CertOCSPResult, len(reqData.Certs))
+
+	for _, certB64 := range reqData.Certs {
+		wg.Add(1)
+		go func(b64 string) {
+			defer wg.Done()
+			certData, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				resultsChan <- CertOCSPResult{Status: "error", Message: "Invalid Base64"}
+				return
+			}
+			resultsChan <- processPublicCertAndOCSP(certData)
+		}(certB64)
+	}
+
+	wg.Wait()
+	close(resultsChan)
+
+	for res := range resultsChan {
+		results = append(results, res)
+	}
+
+	log.Printf("IPA Cert Check job finished: %d results", len(results))
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(results)
 }
 
 func resultHandler(w http.ResponseWriter, r *http.Request) {
@@ -180,8 +250,97 @@ func resultHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(res)
 }
 
+// formatCertInfo formats x509.Certificate details into a readable string
+func formatCertInfo(cert *x509.Certificate) string {
+	var info strings.Builder
+	info.WriteString(fmt.Sprintf("Subject: %s\n", cert.Subject.String()))
+	info.WriteString(fmt.Sprintf("Issuer: %s\n", cert.Issuer.String()))
+	info.WriteString(fmt.Sprintf("Serial: %s\n", cert.SerialNumber.String()))
+	info.WriteString(fmt.Sprintf("Valid From: %s\n", cert.NotBefore.Format(time.RFC1123)))
+	info.WriteString(fmt.Sprintf("Valid Until: %s\n", cert.NotAfter.Format(time.RFC1123)))
+	return info.String()
+}
+
+// processPublicCertAndOCSP checks a single public cert
+func processPublicCertAndOCSP(certData []byte) CertOCSPResult {
+	leafCert, err := x509.ParseCertificate(certData)
+	if err != nil {
+		return CertOCSPResult{Status: "error", Message: "Failed to parse certificate: " + err.Error()}
+	}
+
+	serial := leafCert.SerialNumber.String()
+	subject := leafCert.Subject.String()
+	certInfo := formatCertInfo(leafCert)
+
+	if len(leafCert.OCSPServer) == 0 {
+		return CertOCSPResult{Status: "error", Serial: serial, Subject: subject, CertInfo: certInfo, Message: "Certificate does not have an OCSP server defined"}
+	}
+	ocspURL := leafCert.OCSPServer[0]
+
+	// Find Issuer
+	var issuer *x509.Certificate
+	if len(leafCert.IssuingCertificateURL) > 0 {
+		for _, url := range leafCert.IssuingCertificateURL {
+			ic, err := fetchCertFromURL(url)
+			if err == nil && ic != nil {
+				// Verify the fetched cert is the correct issuer
+				if err := leafCert.CheckSignatureFrom(ic); err == nil {
+					issuer = ic
+					log.Printf("Fetched issuer for %s from %s", subject, url)
+					break
+				}
+			}
+		}
+	}
+
+	if issuer == nil {
+		return CertOCSPResult{Status: "error", Serial: serial, Subject: subject, CertInfo: certInfo, Message: "Issuer certificate could not be found or fetched. Cannot check OCSP.", IssuerNotFound: true}
+	}
+
+	// Create Request
+	ocspReqBytes, err := ocsp.CreateRequest(leafCert, issuer, nil)
+	if err != nil {
+		return CertOCSPResult{Status: "error", Serial: serial, Subject: subject, CertInfo: certInfo, Message: "Failed to create OCSP request: " + err.Error()}
+	}
+
+	// Send Request
+	ocspResp, err := sendOCSPRequest(ocspURL, ocspReqBytes, leafCert)
+	if err != nil {
+		return CertOCSPResult{Status: "error", Serial: serial, Subject: subject, CertInfo: certInfo, Message: err.Error()}
+	}
+	
+	parsed, err := ocsp.ParseResponseForCert(ocspResp, leafCert, issuer)
+	if err != nil {
+		// This can fail if the response is "Unauthorized"
+		// Try parsing without validation first
+		unverifiedResp, errParse := ocsp.ParseResponse(ocspResp, nil)
+		// Clandestine's Fix for build error: Cast status values to int for comparison
+		if errParse == nil && unverifiedResp != nil && int(unverifiedResp.Status) == int(ocsp.Unauthorized) {
+			return CertOCSPResult{Status: "error", Serial: serial, Subject: subject, CertInfo: certInfo, Message: "OCSP responder returned: Unauthorized. (This is common for new certs)"}
+		}
+		return CertOCSPResult{Status: "error", Serial: serial, Subject: subject, CertInfo: certInfo, Message: "Invalid OCSP response signature: " + err.Error()}
+	}
+
+	switch parsed.Status {
+	case ocsp.Good:
+		return CertOCSPResult{Status: "good", Serial: serial, Subject: subject, CertInfo: certInfo, Message: "Certificate is VALID"}
+	case ocsp.Revoked:
+		return CertOCSPResult{
+			Status:    "revoked",
+			Serial:    serial,
+			Subject:   subject,
+			CertInfo:  certInfo,
+			RevokedAt: parsed.RevokedAt.UTC().Format(time.RFC3339),
+			Message:   fmt.Sprintf("Certificate was REVOKED at %s reason: %d", parsed.RevokedAt, parsed.RevocationReason),
+		}
+	default: // ocsp.Unknown
+		return CertOCSPResult{Status: "unknown", Serial: serial, Subject: subject, CertInfo: certInfo, Message: "OCSP status UNKNOWN"}
+	}
+}
+
+
+// processP12AndOCSP checks a P12 file (which includes the private key and chain)
 func processP12AndOCSP(p12data []byte, password string) JobResult {
-	// ToPEM decodes the P12. This now uses sslmate/go-pkcs12 which supports SHA256.
 	blocks, err := pkcs12.ToPEM(p12data, password)
 	if err != nil {
 		return JobResult{Status: "error", Message: "Incorrect password or invalid P12: " + err.Error()}
@@ -196,37 +355,40 @@ func processP12AndOCSP(p12data []byte, password string) JobResult {
 			if err != nil {
 				continue
 			}
-
-			// Simple heuristic: The leaf cert is the one that is *not* a CA
-			// and (usually) has the OCSP server URL.
 			if !cert.IsCA && len(cert.OCSPServer) > 0 {
 				if leafCert == nil {
 					leafCert = cert
-				} else {
-					// Found another non-CA cert? Add to chain for now.
-					chainCerts = append(chainCerts, cert)
 				}
 			} else {
 				chainCerts = append(chainCerts, cert)
 			}
 		}
 	}
-
-	// Fallback: if no clear leaf was found, assume the first cert is the leaf.
+	
+	// Fallback logic if first heuristic fails
 	if leafCert == nil {
-		for i, c := range chainCerts {
-			if !c.IsCA {
-				leafCert = c
-				// Remove from chain
-				chainCerts = append(chainCerts[:i], chainCerts[i+1:]...)
-				break
+		for _, b := range blocks {
+			if b.Type == "CERTIFICATE" {
+				cert, err := x509.ParseCertificate(b.Bytes)
+				if err != nil { continue }
+				if !cert.IsCA {
+					leafCert = cert
+				} else {
+					chainCerts = append(chainCerts, cert)
+				}
 			}
 		}
 	}
 	// If still no leaf, grab the very first cert.
-	if leafCert == nil && len(chainCerts) > 0 {
-		leafCert = chainCerts[0]
-		chainCerts = chainCerts[1:]
+	if leafCert == nil {
+		for _, b := range blocks {
+			if b.Type == "CERTIFICATE" {
+				cert, err := x509.ParseCertificate(b.Bytes)
+				if err != nil { continue }
+				leafCert = cert // Just grab the first one
+				break
+			}
+		}
 	}
 
 	if leafCert == nil {
@@ -234,9 +396,10 @@ func processP12AndOCSP(p12data []byte, password string) JobResult {
 	}
 
 	serial := leafCert.SerialNumber.String()
+	certInfo := formatCertInfo(leafCert) // <-- Get "More Info" details
 
 	if len(leafCert.OCSPServer) == 0 {
-		return JobResult{Status: "error", SerialNumber: serial, Message: "Certificate does not have an OCSP server defined"}
+		return JobResult{Status: "error", SerialNumber: serial, CertInfo: certInfo, Message: "Certificate does not have an OCSP server defined"}
 	}
 	ocspURL := leafCert.OCSPServer[0]
 
@@ -244,8 +407,10 @@ func processP12AndOCSP(p12data []byte, password string) JobResult {
 	var issuer *x509.Certificate
 	for _, c := range chainCerts {
 		if c.Subject.String() == leafCert.Issuer.String() {
-			issuer = c
-			break
+			if err := leafCert.CheckSignatureFrom(c); err == nil {
+ 				issuer = c
+				break
+			}
 		}
 	}
 
@@ -253,8 +418,9 @@ func processP12AndOCSP(p12data []byte, password string) JobResult {
 		for _, url := range leafCert.IssuingCertificateURL {
 			ic, err := fetchCertFromURL(url)
 			if err == nil && ic != nil {
-				if ic.Subject.String() == leafCert.Issuer.String() {
+				if err := leafCert.CheckSignatureFrom(ic); err == nil {
 					issuer = ic
+					log.Printf("Fetched issuer for %s from %s", leafCert.Subject.String(), url)
 					break
 				}
 			}
@@ -262,62 +428,76 @@ func processP12AndOCSP(p12data []byte, password string) JobResult {
 	}
 
 	if issuer == nil {
-		return JobResult{Status: "error", SerialNumber: serial, Message: "Issuer certificate not found. Please include full chain in P12."}
+		return JobResult{Status: "error", SerialNumber: serial, CertInfo: certInfo, Message: "Issuer certificate not found. Please include full chain in P12."}
 	}
 
 	// Create Request
 	ocspReqBytes, err := ocsp.CreateRequest(leafCert, issuer, nil)
 	if err != nil {
-		return JobResult{Status: "error", SerialNumber: serial, Message: "Failed to create OCSP request: " + err.Error()}
+		return JobResult{Status: "error", SerialNumber: serial, CertInfo: certInfo, Message: "Failed to create OCSP request: " + err.Error()}
 	}
 
 	// Send Request
-	httpClient := &http.Client{Timeout: 10 * time.Second}
-	httpReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ocspURL, bytes.NewReader(ocspReqBytes))
+	ocspResp, err := sendOCSPRequest(ocspURL, ocspReqBytes, leafCert)
 	if err != nil {
-		return JobResult{Status: "error", SerialNumber: serial, Message: "Failed to build HTTP request"}
+		return JobResult{Status: "error", SerialNumber: serial, CertInfo: certInfo, Message: err.Error()}
 	}
 
-	httpReq.Header.Set("Content-Type", "application/ocsp-request")
-	httpReq.Header.Set("Accept", "application/ocsp-response")
-	httpReq.Header.Set("User-Agent", "Go-OCSP-Checker/1.0")
-
-	httpResp, err := httpClient.Do(httpReq)
+	parsed, err := ocsp.ParseResponseForCert(ocspResp, leafCert, issuer)
 	if err != nil {
-		return JobResult{Status: "error", SerialNumber: serial, Message: "OCSP network error: " + err.Error()}
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode != http.StatusOK {
-		return JobResult{Status: "error", SerialNumber: serial, Message: fmt.Sprintf("OCSP responder error: %d", httpResp.StatusCode)}
-	}
-
-	respBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
-	if err != nil {
-		return JobResult{Status: "error", SerialNumber: serial, Message: "Failed to read OCSP response"}
-	}
-
-	parsed, err := ocsp.ParseResponseForCert(respBytes, leafCert, issuer)
-	if err != nil {
-		return JobResult{Status: "error", SerialNumber: serial, Message: "Invalid OCSP response signature: " + err.Error()}
+		// Clandestine's Fix: Add "Unauthorized" check to P12 handler for consistency
+		unverifiedResp, errParse := ocsp.ParseResponse(ocspResp, nil)
+		if errParse == nil && unverifiedResp != nil && int(unverifiedResp.Status) == int(ocsp.Unauthorized) {
+			return JobResult{Status: "error", SerialNumber: serial, CertInfo: certInfo, Message: "OCSP responder returned: Unauthorized. (This is common for new certs)"}
+		}
+		return JobResult{Status: "error", SerialNumber: serial, CertInfo: certInfo, Message: "Invalid OCSP response signature: " + err.Error()}
 	}
 
 	switch parsed.Status {
 	case ocsp.Good:
-		return JobResult{Status: "good", SerialNumber: serial, Message: "Certificate is VALID"}
+		return JobResult{Status: "good", SerialNumber: serial, CertInfo: certInfo, Message: "Certificate is VALID"}
 	case ocsp.Revoked:
 		return JobResult{
 			Status:       "revoked",
 			SerialNumber: serial,
+			CertInfo:     certInfo,
 			RevokedAt:    parsed.RevokedAt.UTC().Format(time.RFC3339),
 			Message:      fmt.Sprintf("Certificate was REVOKED at %s reason: %d", parsed.RevokedAt, parsed.RevocationReason),
 		}
-	case ocsp.Unknown:
-		return JobResult{Status: "unknown", SerialNumber: serial, Message: "OCSP status UNKNOWN"}
-	default:
-		return JobResult{Status: "error", SerialNumber: serial, Message: "Unhandled OCSP status"}
+	default: // ocsp.Unknown
+		return JobResult{Status: "unknown", SerialNumber: serial, CertInfo: certInfo, Message: "OCSP status UNKNOWN"}
 	}
 }
+
+
+func sendOCSPRequest(ocspURL string, reqBytes []byte, leaf *x509.Certificate) ([]byte, error) {
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	httpReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ocspURL, bytes.NewReader(reqBytes))
+	if err != nil {
+		return nil, fmt.Errorf("failed to build HTTP request: %w", err)
+	}
+
+	httpReq.Header.Set("Content-Type", "application/ocsp-request")
+	httpReq.Header.Set("Accept", "application/ocsp-response")
+	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0")
+
+	httpResp, err := httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("OCSP network error: %w", err)
+	}
+	defer httpResp.Body.Close()
+
+	if httpResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("OCSP responder error: %d", httpResp.StatusCode)
+	}
+
+	respBytes, err := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read OCSP response: %w", err)
+	}
+	return respBytes, nil
+}
+
 
 func fetchCertFromURL(url string) (*x509.Certificate, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -344,10 +524,12 @@ func fetchCertFromURL(url string) (*x509.Certificate, error) {
 		return nil, err
 	}
 
+	// Try DER first (common for .cer)
 	if cert, err := x509.ParseCertificate(b); err == nil {
 		return cert, nil
 	}
 
+	// Fallback to PEM
 	block, _ := pem.Decode(b)
 	if block != nil {
 		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {

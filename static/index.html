@@ -1,72 +1,153 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>OCSP Status Checker</title>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cert Tool</title>
     <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
     <style>
-        /* Custom styles for better file input */
+        /* Minor helpers that Tailwind doesn't cover succinctly in the file input pseudo-element */
         input[type="file"]::file-selector-button {
-            @apply bg-indigo-50 text-indigo-700 font-semibold border-0 px-4 py-2 rounded-lg cursor-pointer transition-colors duration-200 hover:bg-indigo-100;
+            padding: .5rem 1rem;
+        }
+        /* Make pre elements behave and wrap nicely across sizes */
+        pre {
+            white-space: pre-wrap; /* allow wrapping */
+            word-break: break-word; /* break long strings */
+        }
+        /* Fallback for very long mono strings in small screens */
+        .mono-break {
+            word-break: break-all;
         }
     </style>
 </head>
-<body class="bg-slate-100 font-sans min-h-screen flex items-center justify-center p-4">
+<body class="bg-slate-100 font-sans min-h-screen flex items-start justify-center py-8 px-4">
 
-    <div class="max-w-xl w-full">
-        <div class="bg-white p-6 sm:p-8 rounded-xl shadow-xl">
-            <h1 class="text-3xl font-bold text-slate-800 text-center mb-2">Certificate OCSP Checker</h1>
-            <p class="text-slate-600 text-center mb-6">Upload a .p12 file to check its OCSP status.</p>
+    <div class="w-full max-w-5xl bg-white rounded-2xl shadow-xl overflow-hidden">
 
-            <form id="uploadForm" class="space-y-6">
+        <!-- Header -->
+        <div class="px-5 py-6 sm:px-8 sm:py-8 border-b border-slate-200">
+            <div class="flex items-center justify-between gap-4 flex-wrap">
                 <div>
-                    <label for="p12file" class="block text-sm font-medium text-slate-700 mb-1">P12 File</label>
-                    <input type="file" id="p12file" name="p12file" required
-                           class="block w-full text-sm text-slate-500 border border-slate-300 rounded-lg cursor-pointer
-                                  file:mr-4 file:py-2 file:px-4 file:rounded-l-lg file:border-0
-                                  file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-700
-                                  hover:file:bg-indigo-100 transition-colors duration-200"
-                           accept=".p12,.pfx">
+                    <h1 class="text-2xl sm:text-3xl font-bold text-slate-800">Certificate / IPA Checker</h1>
+                    <p class="text-sm sm:text-base text-slate-600 mt-1">Upload .p12 or .ipa files and inspect OCSP / provisioning details</p>
                 </div>
-                
-                <div>
-                    <label for="password" class="block text-sm font-medium text-slate-700">Password</label>
-                    <input type="password" id="password" name="password"
-                           placeholder="Enter password (leave blank if none)"
-                           class="mt-1 block w-full px-4 py-2 border border-slate-300 rounded-lg shadow-sm
-                                  placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500">
+                <div class="mt-3 sm:mt-0">
+                    <!-- Tab control (compact on mobile) -->
+                    <div class="inline-flex bg-slate-50 rounded-full p-1 shadow-sm border border-slate-100">
+                        <button id="tab-p12" class="tab-button px-4 py-2 rounded-full text-sm sm:text-base font-medium text-indigo-700 bg-indigo-100/80" onclick="showTab('p12')">P12</button>
+                        <button id="tab-ipa" class="tab-button px-4 py-2 rounded-full text-sm sm:text-base font-medium text-slate-600 hover:text-slate-800" onclick="showTab('ipa')">IPA</button>
+                    </div>
                 </div>
-                
-                <button type="submit" id="submitButton"
-                        class="w-full flex items-center justify-center bg-indigo-600 text-white font-bold py-3 px-4 rounded-lg
-                               shadow-lg hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2
-                               transition-all duration-200 ease-in-out disabled:opacity-75 disabled:cursor-wait">
-                    <svg id="spinner" class="animate-spin -ml-1 mr-3 h-5 w-5 text-white hidden" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                    </svg>
-                    <span id="buttonText">Check Status</span>
-                </button>
-            </form>
+            </div>
         </div>
 
-        <div id="resultCard" class="mt-6 p-6 rounded-xl shadow-xl hidden">
-            <div class="flex items-start">
-                <div id="resultIcon" class="flex-shrink-0 w-12 h-12 rounded-full flex items-center justify-center">
-                    </div>
-                <div class="ml-4 flex-1">
-                    <h2 id="resultStatus" class="text-xl font-bold"></h2>
-                    <p id="resultMessage" class="mt-1 text-sm"></p>
-                    
-                    <div class="mt-4 pt-4 border-t border-white/20 space-y-2 text-sm">
-                        <div id="serialRow" class="hidden">
-                            <strong class="font-medium">Serial:</strong>
-                            <span id="resultSerial" class="font-mono block sm:inline"></span>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-6 p-6 sm:p-8">
+            <!-- Left column: P12 panel (stacked on mobile) -->
+            <div id="panel-p12" class="space-y-6 col-span-1">
+                <div class="bg-white rounded-xl p-5 sm:p-6 shadow-sm border border-slate-100">
+                    <h2 class="text-lg sm:text-xl font-semibold text-slate-800">Certificate OCSP Checker</h2>
+                    <p class="text-sm text-slate-600 mt-1">Upload a .p12/.pfx and check it's status.</p>
+
+                    <form id="uploadFormP12" class="mt-4 space-y-4">
+                        <div>
+                            <label for="p12file" class="block text-sm font-medium text-slate-700 mb-1">P12 File</label>
+                            <input type="file" id="p12file" name="p12file" required accept=".p12,.pfx"
+                                class="w-full text-sm text-slate-500 border border-slate-300 rounded-lg cursor-pointer file:rounded-l file:border-0 file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
                         </div>
-                        <div id="revokedRow" class="hidden">
-                            <strong class="font-medium">Revoked At:</strong>
-                            <span id="resultRevokedAt" class="font-mono"></span>
+
+                        <div>
+                            <label for="password" class="block text-sm font-medium text-slate-700 mb-1">Password</label>
+                            <input type="password" id="password" name="password" placeholder="Password (if any)"
+                                class="w-full px-4 py-2 border border-slate-300 rounded-lg placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" />
+                        </div>
+
+                        <div class="flex gap-3">
+                            <button type="submit" id="submitButtonP12" class="flex-1 inline-flex items-center justify-center gap-3 bg-indigo-600 text-white font-semibold py-2 px-3 rounded-lg shadow hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                                <svg id="spinnerP12" class="animate-spin hidden h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                                <span id="buttonTextP12">Check Status</span>
+                            </button>
+                            <button type="button" id="resetP12" class="inline-flex items-center justify-center gap-2 py-2 px-4 border border-slate-200 rounded-lg text-sm text-slate-700 hover:bg-slate-50">Reset</button>
+                        </div>
+                    </form>
+
+                    <div id="resultCardP12" class="mt-4 hidden rounded-lg p-4"></div>
+                </div>
+
+                <!-- Certificate details (expandable) -->
+                <div id="moreInfoP12" class="hidden bg-white rounded-xl p-4 shadow-sm border border-slate-100">
+                    <button onclick="toggleDetails('detailsP12')" class="text-sm text-indigo-600 font-medium">Show Full Cert Info</button>
+                    <div id="detailsP12" class="mt-3 hidden">
+                        <pre id="resultCertInfoP12" class="text-xs mono-break"></pre>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right column: IPA panel -->
+            <div id="panel-ipa" class="col-span-1 hidden space-y-6">
+                <div class="bg-white rounded-xl p-5 sm:p-6 shadow-sm border border-slate-100">
+                    <h2 class="text-lg sm:text-xl font-semibold text-slate-800">IPA Provisioning Checker</h2>
+                    <p class="text-sm text-slate-600 mt-1">Upload an .ipa to analyze it.</p>
+
+                    <form id="uploadFormIPA" class="mt-4 space-y-4">
+                        <div>
+                            <label for="ipafile" class="block text-sm font-medium text-slate-700 mb-1">IPA File</label>
+                            <input type="file" id="ipafile" name="ipafile" required accept=".ipa" class="w-full text-sm text-slate-500 border border-slate-300 rounded-lg cursor-pointer" />
+                        </div>
+
+                        <div class="flex gap-3">
+                            <button type="submit" id="submitButtonIPA" class="flex-1 inline-flex items-center justify-center gap-3 bg-indigo-600 text-white font-semibold py-2 px-3 rounded-lg shadow hover:bg-indigo-700"> 
+                                <svg id="spinnerIPA" class="animate-spin hidden h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                                <span id="buttonTextIPA">Analyze IPA</span>
+                            </button>
+                            <button type="button" id="resetIPA" class="inline-flex items-center justify-center gap-2 py-2 px-4 border border-slate-200 rounded-lg text-sm text-slate-700 hover:bg-slate-50">Reset</button>
+                        </div>
+                    </form>
+
+                    <div id="statusIPA" class="mt-3 text-sm text-slate-600 hidden"></div>
+                </div>
+
+                <div id="resultCardIPA" class="hidden bg-slate-800 text-slate-100 rounded-xl p-4 shadow-sm">
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                            <h3 id="ipaProfileName" class="text-lg font-bold text-white truncate"></h3>
+                            <p id="ipaSigner" class="text-sm text-slate-300 mt-1 truncate"></p>
+                            <p id="ipaTeamID" class="text-xs font-mono text-slate-300"></p>
+                            <p id="ipaExpiration" class="text-sm text-slate-300 mt-1"></p>
+                        </div>
+                        <div>
+                            <div id="maplesignNote" class="hidden bg-amber-500/20 text-amber-100 rounded-md p-2 text-sm"></div>
+                            <div class="mt-2 space-y-2">
+                                <div>
+                                    <div class="flex justify-between text-xs text-slate-300 mb-1"><span>Enterprise</span><span id="meterEnterpriseText">0%</span></div>
+                                    <div class="w-full bg-slate-700 rounded-full h-2.5"><div id="meterEnterprise" class="meter-bar rounded-full" style="width:0%"></div></div>
+                                </div>
+                                <div>
+                                    <div class="flex justify-between text-xs text-slate-300 mb-1"><span>Ad-Hoc</span><span id="meterAdHocText">0%</span></div>
+                                    <div class="w-full bg-slate-700 rounded-full h-2.5"><div id="meterAdHoc" class="meter-bar rounded-full" style="width:0%"></div></div>
+                                </div>
+                                <div>
+                                    <div class="flex justify-between text-xs text-slate-300 mb-1"><span>Development</span><span id="meterDevText">0%</span></div>
+                                    <div class="w-full bg-slate-700 rounded-full h-2.5"><div id="meterDev" class="meter-bar rounded-full" style="width:0%"></div></div>
+                                </div>
+                                <div>
+                                    <div class="flex justify-between text-xs text-slate-300 mb-1"><span>App Store</span><span id="meterStoreText">0%</span></div>
+                                    <div class="w-full bg-slate-700 rounded-full h-2.5"><div id="meterStore" class="meter-bar rounded-full" style="width:0%"></div></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="mt-4 pt-4 border-t border-slate-700">
+                        <h4 class="font-semibold text-slate-100 mb-2">Certificate Status</h4>
+                        <div id="ocspResultsContainer" class="space-y-3"></div>
+                    </div>
+
+                    <div id="moreInfoIPA" class="mt-4 hidden">
+                        <button onclick="toggleDetails('detailsIPA')" class="text-sm text-indigo-300">Show Provisioned Devices (<span id="deviceCount">0</span>)</button>
+                        <div id="detailsIPA" class="mt-3 hidden">
+                            <div id="deviceList" class="bg-slate-700/40 p-3 rounded-md text-xs font-mono max-h-52 overflow-auto mono-break"></div>
                         </div>
                     </div>
                 </div>
@@ -76,143 +157,332 @@
     </div>
 
     <script>
-        const uploadForm = document.getElementById('uploadForm');
-        const submitButton = document.getElementById('submitButton');
-        const spinner = document.getElementById('spinner');
-        const buttonText = document.getElementById('buttonText');
-        const resultCard = document.getElementById('resultCard');
-        
-        // Result card elements
-        const resultIcon = document.getElementById('resultIcon');
-        const resultStatus = document.getElementById('resultStatus');
-        const resultMessage = document.getElementById('resultMessage');
-        const serialRow = document.getElementById('serialRow');
-        const resultSerial = document.getElementById('resultSerial');
-        const revokedRow = document.getElementById('revokedRow');
-        const resultRevokedAt = document.getElementById('resultRevokedAt');
-
-        // Icons
+        // Keep existing JS mostly intact but adapt to new DOM structure and provide responsive-friendly behavior
         const icons = {
-            good: `<svg xmlns="http://www.w3.org/2000/svg" class="h-7 w-7 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>`,
-            revoked: `<svg xmlns="http://www.w3.org/2000/svg" class="h-7 w-7 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>`,
-            error: `<svg xmlns="http://www.w3.org/2000/svg" class="h-7 w-7 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>`,
-            unknown: `<svg xmlns="http://www.w3.org/2000/svg" class="h-7 w-7 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.79 4 4s-1.79 4-4 4c-1.742 0-3.223-.835-3.772-2H8.228z" /><path stroke-linecap="round" stroke-linejoin="round" d="M16 12a4 4 0 10-8 0 4 4 0 008 0zm0 0v1.5a2.5 2.5 0 005 0V12a9 9 0 10-9 9m4.5-1.206a8.959 8.959 0 01-4.5 1.206" /></svg>`,
-            processing: `<svg class="h-7 w-7 text-white animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>`
+            good: '<svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>',
+            revoked: '<svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>',
+            error: '<svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>',
+            processing: '<svg class="h-6 w-6 text-white animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>'
         };
 
-        // Styles
         const styles = {
             good: { bg: 'bg-green-600', text: 'text-green-100', iconBg: 'bg-green-500' },
             revoked: { bg: 'bg-red-600', text: 'text-red-100', iconBg: 'bg-red-500' },
             error: { bg: 'bg-red-600', text: 'text-red-100', iconBg: 'bg-red-500' },
-            unknown: { bg: 'bg-amber-600', text: 'text-amber-100', iconBg: 'bg-amber-500' },
             processing: { bg: 'bg-blue-600', text: 'text-blue-100', iconBg: 'bg-blue-500' }
         };
 
-        uploadForm.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            setLoading(true);
-            displayResult({ status: 'processing', message: 'Uploading and queueing job...' });
-            
-            const formData = new FormData(uploadForm);
-            
-            try {
-                const uploadResponse = await fetch('/upload', {
-                    method: 'POST',
-                    body: formData,
-                });
-                
-                if (!uploadResponse.ok) {
-                    const errorText = await uploadResponse.text();
-                    throw new Error(errorText || 'Upload failed');
-                }
-                
-                const { id } = await uploadResponse.json();
-                pollForResult(id);
+        let els = {};
 
-            } catch (err) {
-                setLoading(false);
-                displayResult({ status: 'error', message: err.message });
+        function showTab(tabName) {
+            const p12 = document.getElementById('panel-p12');
+            const ipa = document.getElementById('panel-ipa');
+            const tabP12Btn = document.getElementById('tab-p12');
+            const tabIPAbtn = document.getElementById('tab-ipa');
+
+            if (tabName === 'p12') {
+                p12.classList.remove('hidden');
+                ipa.classList.add('hidden');
+                tabP12Btn.classList.add('bg-indigo-100/80','text-indigo-700');
+                tabIPAbtn.classList.remove('bg-indigo-100/80','text-indigo-700');
+                tabIPAbtn.classList.add('text-slate-600');
+            } else {
+                p12.classList.add('hidden');
+                ipa.classList.remove('hidden');
+                tabIPAbtn.classList.add('bg-indigo-100/80','text-indigo-700');
+                tabP12Btn.classList.remove('bg-indigo-100/80','text-indigo-700');
+                tabP12Btn.classList.add('text-slate-600');
             }
-        });
+            // reset forms when switching
+            resetP12Form();
+            resetIPAForm();
+        }
 
-        function pollForResult(jobID) {
-            displayResult({ status: 'processing', message: 'Checking OCSP status... This may take a moment.' });
-            
+        function toggleDetails(id) {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.classList.toggle('hidden');
+        }
+
+        function setLoadingP12(isLoading) {
+            if (!els.submitButtonP12) return;
+            els.submitButtonP12.disabled = isLoading;
+            els.spinnerP12.classList.toggle('hidden', !isLoading);
+            els.buttonTextP12.textContent = isLoading ? 'Processing...' : 'Check Status';
+        }
+
+        function resetP12Form() {
+            if (!els.uploadFormP12) return;
+            els.uploadFormP12.reset();
+            const rc = document.getElementById('resultCardP12');
+            rc.className = 'mt-4 hidden rounded-lg p-4';
+            document.getElementById('detailsP12').classList.add('hidden');
+            setLoadingP12(false);
+        }
+
+        function displayResultP12(result) {
+            const status = result.status || 'error';
+            const style = styles[status] || styles.error;
+            const rc = document.getElementById('resultCardP12');
+            rc.className = `mt-4 rounded-lg p-4 ${style.bg} ${style.text}`;
+            rc.innerHTML = `
+                <div class="flex gap-3 items-start">
+                    <div class="${style.iconBg} p-2 rounded-full flex items-center justify-center">${icons[status] || icons.error}</div>
+                    <div class="flex-1">
+                        <div class="font-semibold text-lg">${(status.charAt(0).toUpperCase() + status.slice(1))}</div>
+                        <div class="mt-1 text-sm opacity-90">${result.message || 'No details provided.'}</div>
+                        <div class="mt-3 text-xs mono-break">
+                            ${result.serial ? `<div><strong>Serial:</strong> <span class="font-mono">${result.serial}</span></div>` : ''}
+                            ${result.revoked_at ? `<div><strong>Revoked:</strong> ${new Date(result.revoked_at).toLocaleString()}</div>` : ''}
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            if (result.cert_info) {
+                const more = document.getElementById('moreInfoP12');
+                more.classList.remove('hidden');
+                document.getElementById('resultCertInfoP12').textContent = result.cert_info;
+            }
+        }
+
+        async function handleP12Submit(e) {
+            e.preventDefault();
+            setLoadingP12(true);
+            displayResultP12({ status: 'processing', message: 'Uploading and queueing job...' });
+
+            const formData = new FormData(els.uploadFormP12);
+            try {
+                const uploadResponse = await fetch('/upload-p12', { method: 'POST', body: formData });
+                if (!uploadResponse.ok) {
+                    const err = await uploadResponse.text();
+                    throw new Error(err || 'Upload failed');
+                }
+                const { id } = await uploadResponse.json();
+                pollForResultP12(id);
+            } catch (err) {
+                setLoadingP12(false);
+                displayResultP12({ status: 'error', message: err.message });
+            }
+        }
+
+        function pollForResultP12(jobID) {
+            displayResultP12({ status: 'processing', message: 'Checking certificate status... This may take a moment.' });
             const interval = setInterval(async () => {
                 try {
                     const resultResponse = await fetch(`/result/${jobID}`);
                     if (!resultResponse.ok) {
-                        // Job not found yet, keep polling
                         if (resultResponse.status === 404) return;
-                        // Other error
                         throw new Error('Failed to fetch result');
                     }
-                    
                     const result = await resultResponse.json();
-                    
                     if (result.status !== 'processing') {
                         clearInterval(interval);
-                        setLoading(false);
-                        displayResult(result);
-                    } else {
-                        // Update processing message if needed
-                        resultMessage.textContent = result.message || 'Still processing...';
+                        setLoadingP12(false);
+                        displayResultP12(result);
                     }
                 } catch (err) {
                     clearInterval(interval);
-                    setLoading(false);
-                    displayResult({ status: 'error', message: err.message });
+                    setLoadingP12(false);
+                    displayResultP12({ status: 'error', message: err.message });
                 }
-            }, 2000); // Poll every 2 seconds
+            }, 2000);
         }
 
-        function setLoading(isLoading) {
-            submitButton.disabled = isLoading;
-            if (isLoading) {
-                spinner.classList.remove('hidden');
-                buttonText.textContent = 'Processing...';
-            } else {
-                spinner.classList.add('hidden');
-                buttonText.textContent = 'Check Status';
+        function setLoadingIPA(isLoading, message = '') {
+            if (!els.submitButtonIPA) return;
+            els.submitButtonIPA.disabled = isLoading;
+            els.spinnerIPA.classList.toggle('hidden', !isLoading);
+            els.buttonTextIPA.textContent = isLoading ? 'Analyzing...' : 'Analyze IPA';
+            const s = document.getElementById('statusIPA');
+            s.textContent = message;
+            s.classList.toggle('hidden', !message);
+        }
+
+        function resetIPAForm() {
+            if (!els.uploadFormIPA) return;
+            els.uploadFormIPA.reset();
+            document.getElementById('resultCardIPA').classList.add('hidden');
+            document.getElementById('ocspResultsContainer').innerHTML = '';
+            document.getElementById('moreInfoIPA').classList.add('hidden');
+            document.getElementById('detailsIPA').classList.add('hidden');
+            setLoadingIPA(false);
+        }
+
+        async function handleIPASubmit(e) {
+            e.preventDefault();
+            const file = document.getElementById('ipafile').files[0];
+            if (!file) return;
+
+            setLoadingIPA(true, 'Reading IPA file...');
+            document.getElementById('resultCardIPA').classList.add('hidden');
+
+            try {
+                const provisionData = await extractProvisionFile(file);
+                setLoadingIPA(true, 'Parsing provisioning profile...');
+                const profile = parseProvisioningProfile(provisionData);
+                displayProfileInfo(profile);
+                setLoadingIPA(true, 'Checking certificate status...');
+                await checkIPACerts(profile.DeveloperCertificates);
+                setLoadingIPA(false);
+                document.getElementById('resultCardIPA').classList.remove('hidden');
+            } catch (err) {
+                setLoadingIPA(false);
+                const s = document.getElementById('statusIPA');
+                s.textContent = `Error: ${err.message}`;
+                s.classList.remove('hidden');
             }
         }
 
-        function displayResult(result) {
-            const status = result.status || 'error';
-            const style = styles[status] || styles.error;
-            
-            // Clear old styles
-            resultCard.classList.remove('bg-green-600', 'bg-red-600', 'bg-amber-600', 'bg-blue-600', 'text-green-100', 'text-red-100', 'text-amber-100', 'text-blue-100');
-            resultIcon.classList.remove('bg-green-500', 'bg-red-500', 'bg-amber-500', 'bg-blue-500');
-            
-            // Add new styles
-            resultCard.classList.add(style.bg, style.text);
-            resultIcon.classList.add(style.iconBg);
-            
-            // Set content
-            resultIcon.innerHTML = icons[status] || icons.error;
-            resultStatus.textContent = status.charAt(0).toUpperCase() + status.slice(1);
-            resultMessage.textContent = result.message || 'No details provided.';
-            
-            // Serial
-            if (result.serial) {
-                resultSerial.textContent = result.serial;
-                serialRow.classList.remove('hidden');
-            } else {
-                serialRow.classList.add('hidden');
+        async function extractProvisionFile(ipaFile) {
+            const zip = await JSZip.loadAsync(ipaFile);
+            const provisionFile = zip.file(/Payload\/.*\.app\/embedded\.mobileprovision$/i);
+            if (provisionFile && provisionFile.length > 0) {
+                return provisionFile[0].async('uint8array');
             }
-            
-            // Revoked At
-            if (result.revoked_at) {
-                resultRevokedAt.textContent = new Date(result.revoked_at).toLocaleString();
-                revokedRow.classList.remove('hidden');
-            } else {
-                revokedRow.classList.add('hidden');
+            const metadataFile = zip.file(/iTunesMetadata\.plist$/i);
+            if (metadataFile && metadataFile.length > 0) {
+                throw new Error('This appears to be an encrypted App Store app. It cannot be analyzed because it lacks a provisioning profile.');
             }
-
-            resultCard.classList.remove('hidden');
+            throw new Error('Could not find "embedded.mobileprovision" file in the IPA.');
         }
+
+        function parseProvisioningProfile(fileData) {
+            const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
+            const rawString = decoder.decode(fileData);
+            const xmlStart = rawString.indexOf('<?xml');
+            const xmlEnd = rawString.indexOf('</plist>');
+            if (xmlStart === -1 || xmlEnd === -1) throw new Error('Could not find XML plist inside provisioning file.');
+            const xmlString = rawString.slice(xmlStart, xmlEnd + 8);
+            const parser = new DOMParser();
+            const xmlDoc = parser.parseFromString(xmlString, 'application/xml');
+
+            const getPlistValue = (key) => {
+                const keyNode = Array.from(xmlDoc.getElementsByTagName('key')).find(k => k.textContent === key);
+                if (!keyNode) return null;
+                return keyNode.nextElementSibling;
+            };
+            const getPlistBool = (key) => {
+                const node = getPlistValue(key);
+                return node ? node.tagName === 'true' : false;
+            };
+            const profile = {};
+            profile.Name = getPlistValue('Name')?.textContent;
+            profile.TeamName = getPlistValue('TeamName')?.textContent;
+            profile.ExpirationDate = new Date(getPlistValue('ExpirationDate')?.textContent);
+            profile.TeamIdentifier = getPlistValue('TeamIdentifier')?.getElementsByTagName('string')[0]?.textContent;
+            profile.ProvisionsAllDevices = getPlistBool('ProvisionsAllDevices');
+            profile.getTaskAllow = getPlistBool('get-task-allow');
+            const provisionedDevicesNode = getPlistValue('ProvisionedDevices');
+            const allDevices = provisionedDevicesNode ? Array.from(provisionedDevicesNode.getElementsByTagName('string')).map(s => s.textContent) : [];
+            profile.ProvisionedDevices = allDevices;
+            const devCertsNode = getPlistValue('DeveloperCertificates');
+            profile.DeveloperCertificates = devCertsNode ? Array.from(devCertsNode.getElementsByTagName('data')).map(d => d.textContent.replace(/\s/g, '')) : [];
+            return profile;
+        }
+
+        function displayProfileInfo(profile) {
+            document.getElementById('ipaProfileName').textContent = profile.Name || 'Unknown Profile';
+            document.getElementById('ipaTeamID').textContent = `Team ID: ${profile.TeamIdentifier || 'N/A'}`;
+            document.getElementById('ipaExpiration').textContent = `Expires: ${profile.ExpirationDate.toLocaleString() || 'N/A'}`;
+            const profileNameLower = (profile.Name || '').toLowerCase();
+            document.getElementById('maplesignNote').classList.toggle('hidden', !(
+                profileNameLower.includes('ms ') || profileNameLower.includes('maplesign') || profileNameLower.includes('kravasign')
+            ));
+
+            const isDev = profile.getTaskAllow;
+            const isEnterprise = profile.ProvisionsAllDevices;
+            const hasDevices = profile.ProvisionedDevices.length > 0;
+            const isAdHoc = hasDevices && !isDev && !isEnterprise;
+            const isStore = !isDev && !isEnterprise && !hasDevices;
+
+            updateMeter('Enterprise', isEnterprise ? 100 : 0);
+            updateMeter('AdHoc', isAdHoc ? 100 : 0);
+            updateMeter('Dev', isDev ? 100 : 0);
+            updateMeter('Store', isStore ? 100 : 0);
+
+            const deviceCount = profile.ProvisionedDevices.length;
+            if (deviceCount > 0) {
+                document.getElementById('deviceCount').textContent = deviceCount;
+                document.getElementById('deviceList').innerHTML = profile.ProvisionedDevices.join('<br>');
+                document.getElementById('moreInfoIPA').classList.remove('hidden');
+            } else {
+                document.getElementById('moreInfoIPA').classList.add('hidden');
+            }
+        }
+
+        function updateMeter(name, percentage) {
+            const el = document.getElementById('meter' + name);
+            const txt = document.getElementById('meter' + name + 'Text');
+            if (el) el.style.width = percentage + '%';
+            if (txt) txt.textContent = percentage + '%';
+        }
+
+        async function checkIPACerts(certsBase64) {
+            const container = document.getElementById('ocspResultsContainer');
+            container.innerHTML = `<div class="flex items-center text-slate-300">${icons.processing}<span class="ml-3">Checking ${certsBase64.length} certificate(s)...</span></div>`;
+            try {
+                const response = await fetch('/check-ipa-certs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ certs: certsBase64 }) });
+                if (!response.ok) throw new Error(`Server error: ${response.statusText}`);
+                const results = await response.json();
+                container.innerHTML = '';
+                let mainSignerSet = false;
+                results.forEach((res, i) => {
+                    const style = styles[res.status] || styles.error;
+                    if (!mainSignerSet && res.subject) {
+                        const cn = res.subject.match(/CN=([^,]+)/);
+                        if (cn && cn[1]) {
+                            document.getElementById('ipaSigner').textContent = `Signer: ${cn[1]}`;
+                            mainSignerSet = true;
+                        }
+                    }
+                    const detailsId = `cert-details-${i}`;
+                    const card = document.createElement('div');
+                    card.className = `p-3 rounded-md ${style.bg} ${style.text}`;
+                    card.innerHTML = `
+                        <div class="flex gap-3 items-start">
+                            <div class="${style.iconBg} p-2 rounded-full">${icons[res.status] || icons.error}</div>
+                            <div class="flex-1">
+                                <div class="font-semibold">${(res.status.charAt(0).toUpperCase() + res.status.slice(1))}</div>
+                                <div class="text-xs opacity-90 mt-1">${res.message || ''}</div>
+                                <div class="mt-2 text-xs mono-break">
+                                    <div title="${res.subject}"><strong>Subject:</strong> ${res.subject || 'N/A'}</div>
+                                    <div><strong>Serial:</strong> <span class="font-mono">${res.serial || 'N/A'}</span></div>
+                                    ${res.revoked_at ? `<div><strong>Revoked:</strong> ${new Date(res.revoked_at).toLocaleString()}</div>` : ''}
+                                </div>
+                                <button class="mt-2 text-sm text-indigo-200" onclick="toggleDetails('${detailsId}')">Show Full Cert Info</button>
+                                <div id="${detailsId}" class="mt-2 hidden">
+                                    <pre class="text-xs mono-break">${res.cert_info || ''}</pre>
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                    container.appendChild(card);
+                });
+            } catch (err) {
+                container.innerHTML = `<div class="p-3 rounded-md bg-red-600 text-red-100"><div class="font-semibold">Error</div><div class="text-sm">${err.message}</div></div>`;
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            els = {
+                uploadFormP12: document.getElementById('uploadFormP12'),
+                submitButtonP12: document.getElementById('submitButtonP12'),
+                spinnerP12: document.getElementById('spinnerP12'),
+                buttonTextP12: document.getElementById('buttonTextP12'),
+                uploadFormIPA: document.getElementById('uploadFormIPA'),
+                submitButtonIPA: document.getElementById('submitButtonIPA'),
+                spinnerIPA: document.getElementById('spinnerIPA'),
+                buttonTextIPA: document.getElementById('buttonTextIPA')
+            };
+
+            els.uploadFormP12.addEventListener('submit', handleP12Submit);
+            els.uploadFormIPA.addEventListener('submit', handleIPASubmit);
+            document.getElementById('resetP12').addEventListener('click', resetP12Form);
+            document.getElementById('resetIPA').addEventListener('click', resetIPAForm);
+
+            showTab('p12');
+        });
     </script>
 </body>
 </html>
